@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.1.1 — 2026-12-11
+
+轮转跑飞之后真正能止住。
+
+- **`/failover stop`**：`agent.cancel({kind:'user'})` + `agent.inbox.clear()`——中止正在跑的那一轮**并**清空已排队的消息。只 `pause` 挡不住已经在宿主队列里的续跑消息。
+- **`/failover stop all`**：遍历 `ctx.agents.list()`，把所有 live agent 一起停掉并置为 paused。
+- **`startPaused: true`**：装载即暂停，要用 `/failover resume` 显式开。给被跑飞烧过一次的 profile 用。
+- 单测 23 → **24** 条。
+
+### 为什么 `pause` 不够
+
+`pause` 只拦住插件**未来**的投递。一旦续跑消息已经 `splice` 进 `next-turn`，宿主会照常 claim 并起新轮；
+只有 `cancel()`（内部 `inbox.clear()` + abort 当前 turn）能同时把它清掉。
+
 ## 1.1.0 — 2026-12-11
 
 把「用户的决定」接进续跑判定，修掉自动续跑压过用户操作的问题。

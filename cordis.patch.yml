@@ -17,6 +17,7 @@
 #   - 失败后你先发了消息 → 续跑丢弃，你的目标优先；
 #   - 你已排队输入 → 插件不插队；
 #   - /failover pause 停用本会话的切换与续跑，/failover resume 恢复，/failover status 看状态。
+#   - /failover stop 中止正在跑的这一轮并清空已排队的消息；/failover stop all 遍历所有 live 会话一起停。
 #
 # 可调项（全部可选）：
 #   chain: []                    # 显式候补顺序，元素为 { provider, model, reasoningEffort? } 或 "provider/model"
@@ -26,6 +27,7 @@
 #   includeProviders: []         # 非空时作为白名单，覆盖 exclude 与 onlyConfigurable
 #   cycle: true                  # 整池试完一遍后从头再来；false = 试完即停
 #   autoContinue: true           # 切换后写入续跑消息并唤醒下一轮
+#   startPaused: false           # true = 装载即暂停，必须 /failover resume 才轮转（被跑飞烧过的 profile 用这个）
 #   triggerCodes: [...]          # 覆盖额度类失败码（QUOTA / ACCOUNT_QUOTA / ...）
 #   triggerPattern: '额度|quota' # 覆盖失败文案匹配；false = 只按码判断
 #   continueText: '...'          # 第一遍续跑消息正文（第二遍起用短文案）

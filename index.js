@@ -165,6 +165,9 @@ function normalizeConfig(raw) {
       ? input.continueText
       : DEFAULT_CONTINUE_TEXT,
     autoContinue: input.autoContinue !== false,
+    // Load the brake first: a profile that has been burned by a runaway
+    // rotation can start paused and opt in with /failover resume.
+    startPaused: input.startPaused === true,
     // A dead quota rejects in milliseconds, so any default gap silently blocks the
     // second switch. Rotation is the point; keep the gap opt-in.
     cooldownMs: finiteOr(input.cooldownMs, 0),
@@ -346,7 +349,7 @@ export function apply(ctx, rawConfig) {
   function stateOf(sessionId) {
     let state = sessions.get(sessionId)
     if (state === undefined) {
-      state = { attempted: new Set(), switches: 0, lastAt: 0, pending: undefined, pendingSince: 0, paused: false }
+      state = { attempted: new Set(), switches: 0, lastAt: 0, pending: undefined, pendingSince: 0, paused: config.startPaused }
       if (sessions.size >= MAX_TRACKED_SESSIONS) {
         const oldest = sessions.keys().next()
         if (oldest.done === false) sessions.delete(oldest.value)
@@ -552,9 +555,50 @@ export function apply(ctx, rawConfig) {
   })
 
   /**
-   * `/failover [status|pause|resume]` — the explicit brake a user reaches for
-   * when the rotation itself becomes the problem.
+   * Abort one agent and drop everything queued for it. Pausing alone is not
+   * enough once a continuation is already inside the host inbox: only cancel()
+   * aborts the running turn AND clears the queue, so nothing can wake it again.
+   * @param {object} agent - live agent to stop.
+   * @param {string} sessionId - its session id, for state bookkeeping.
+   * @returns {string[]} what was actually stopped.
    */
+  function stopAgent(agent, sessionId) {
+    const state = stateOf(sessionId)
+    state.paused = true
+    state.pending = undefined
+    const stopped = []
+    try {
+      const inbox = agent?.inbox
+      if (inbox !== null && typeof inbox === 'object' && typeof inbox.clear === 'function') {
+        const queued = inbox.hasPending === true
+        inbox.clear()
+        if (queued) stopped.push('queued messages')
+      }
+    } catch (error) {
+      warn(`could not clear the inbox for session ${sessionId}`, error)
+    }
+    try {
+      if (typeof agent?.cancel === 'function') {
+        agent.cancel({ kind: 'user' })
+        stopped.push('running turn')
+      }
+    } catch (error) {
+      warn(`could not cancel session ${sessionId}`, error)
+    }
+    return stopped
+  }
+
+  /** Every live agent this Host knows about, or an empty list without the service. */
+  function liveAgents() {
+    try {
+      const agents = typeof ctx.get === 'function' ? ctx.get('agents') : undefined
+      if (agents === null || typeof agents !== 'object' || typeof agents.list !== 'function') return []
+      const list = agents.list()
+      return Array.isArray(list) ? list : []
+    } catch {
+      return []
+    }
+  }
   function installCommand() {
     let commands
     try {
@@ -567,14 +611,35 @@ export function apply(ctx, rawConfig) {
     }
     return commands.register({
       name: 'failover',
-      description: 'Quota failover for this session: /failover [status|pause|resume]',
+      description: 'Quota failover for this session: /failover [status|pause|resume|stop]',
       handler: async ({ agent, rawInput }) => {
         const sessionId = typeof agent?.id === 'string' ? agent.id : undefined
         if (sessionId === undefined) return { kind: 'error', text: 'model-failover: this agent has no session id' }
         const state = stateOf(sessionId)
         const verb = String(rawInput ?? '').trim().toLowerCase()
 
-        if (verb === 'pause' || verb === 'off' || verb === 'stop') {
+        if (verb === 'stop' || verb === 'kill' || verb === 'abort' || verb === 'stop all' || verb === 'stopall') {
+          const text = String(rawInput ?? '').trim().toLowerCase()
+          const every = text === 'stop all' || text === 'stopall' || text === 'kill all'
+          const targets = every
+            ? liveAgents().filter(candidate => typeof candidate?.id === 'string')
+            : [agent]
+          const stopped = []
+          for (const target of targets) {
+            const targetId = typeof target?.id === 'string' ? target.id : undefined
+            if (targetId === undefined) continue
+            const what = stopAgent(target, targetId)
+            stopped.push(`${targetId.slice(0, 12)}: ${what.length === 0 ? 'idle' : what.join(' + ')}`)
+          }
+          return {
+            kind: 'success',
+            text: stopped.length === 0
+              ? 'model-failover: stopped (nothing was running or queued)'
+              : `model-failover: stopped and paused\n${stopped.join('\n')}\n/failover resume turns it back on`,
+          }
+        }
+
+        if (verb === 'pause' || verb === 'off') {
           state.paused = true
           state.pending = undefined
           return { kind: 'success', text: 'model-failover: paused — this session will not switch models or resume on its own' }
@@ -584,7 +649,7 @@ export function apply(ctx, rawConfig) {
           return { kind: 'success', text: 'model-failover: active again' }
         }
         if (verb.length > 0 && verb !== 'status') {
-          return { kind: 'error', text: 'usage: /failover [status|pause|resume]' }
+          return { kind: 'error', text: 'usage: /failover [status|pause|resume|stop]' }
         }
 
         let current

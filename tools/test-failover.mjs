@@ -42,18 +42,27 @@ function harness(config, services = {}) {
 function fakeAgent(current, id = 'session-1') {
   const selected = []
   const followups = []
-  return {
+  const cancels = []
+  const cleared = []
+  const agent = {
     id,
     session: { id },
     model: {
       current: () => current,
       select(route) { selected.push(route) },
     },
-    inbox: { hasPending: false },
+    inbox: {
+      hasPending: false,
+      clear() { cleared.push(true); agent.inbox.hasPending = false },
+    },
     followup(message) { followups.push(message) },
+    cancel(cause, options) { cancels.push({ cause, options }) },
     selected,
     followups,
+    cancels,
+    cleared,
   }
+  return agent
 }
 
 /** Simulate the driver converging: the turn threw, the loop parks at idle. */
@@ -462,9 +471,61 @@ async function casePausedSessionDoesNothing() {
   assert.equal(agent.selected.length, 1, '恢复后重新开始切换')
 }
 
+async function caseStopCommandAbortsAndClears() {
+  const registered = []
+  const { requestError, status } = harness(
+    { chain: ['a/m1', 'b/m2'], cooldownMs: 0 },
+    { commands: { register(definition) { registered.push(definition); return () => {} } } },
+  )
+  const command = registered.find(definition => definition.name === 'failover')
+  assert.ok(command)
+  const agent = fakeAgent({ provider: 'a', model: 'm1' })
+
+  await fail(requestError, agent, quotaFailure)
+  agent.inbox.hasPending = true
+  const result = await command.handler({ agent, rawInput: ' stop' })
+  assert.equal(result.kind, 'success')
+  assert.match(result.text, /queued messages/)
+  assert.match(result.text, /running turn/)
+  assert.equal(agent.cleared.length, 1, '队列必须被清空')
+  assert.equal(agent.cancels.length, 1, '运行中的轮必须被中止')
+  assert.deepEqual(agent.cancels[0].cause, { kind: 'user' })
+
+  converge(status, agent)
+  assert.equal(agent.followups.length, 0, 'stop 之后绝不能再自动起轮')
+
+  await fail(requestError, agent, quotaFailure, { turn: 2 })
+  converge(status, agent)
+  assert.equal(agent.selected.length, 1, 'stop 等于 pause，不再切换')
+
+  const resumed = await command.handler({ agent, rawInput: 'resume' })
+  assert.equal(resumed.kind, 'success')
+  await fail(requestError, agent, quotaFailure, { turn: 3 })
+  converge(status, agent)
+  assert.equal(agent.selected.length, 2, 'resume 后恢复切换')
+}
+
+async function caseStartPaused() {
+  const registered = []
+  const { requestError, status } = harness(
+    { chain: ['a/m1', 'b/m2'], cooldownMs: 0, startPaused: true },
+    { commands: { register(definition) { registered.push(definition); return () => {} } } },
+  )
+  const agent = fakeAgent({ provider: 'a', model: 'm1' })
+  await fail(requestError, agent, quotaFailure)
+  converge(status, agent)
+  assert.equal(agent.selected.length, 0, 'startPaused 装载后默认不切换')
+  const command = registered.find(definition => definition.name === 'failover')
+  const view = await command.handler({ agent, rawInput: 'status' })
+  assert.match(view.text, /paused/)
+  await command.handler({ agent, rawInput: 'resume' })
+  await fail(requestError, agent, quotaFailure, { turn: 2 })
+  converge(status, agent)
+  assert.equal(agent.selected.length, 1, 'resume 后开始切换')
+}
+
 const cases = [
-  ['switch on QUOTA, deliver on idle, once', caseSwitchOnCode],
-  ['match Chinese 额度 wording', caseChineseWording],
+  ['switch on QUOTA, deliver on idle, once', caseSwitchOnCode],  ['match Chinese 额度 wording', caseChineseWording],
   ['leave non-quota failures to the retry policy', caseNonQuotaUntouched],
   ['give up when no candidate remains', caseNoCandidate],
   ['never land on the dsh account route', caseSkipsAccountRoutes],
@@ -485,6 +546,8 @@ const cases = [
   ['plugin injections do not count as user input', casePluginInjectionDoesNotCancel],
   ['queued input skips the continuation', caseQueuedInputSkipsContinuation],
   ['/failover pause stops switching and resuming', casePausedSessionDoesNothing],
+  ['/failover stop aborts and clears the queue', caseStopCommandAbortsAndClears],
+  ['startPaused loads the brake first', caseStartPaused],
 ]
 
 let failed = 0

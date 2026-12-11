@@ -71,10 +71,16 @@ model and carries a built-in `[model changed: A → B]` notice.
 
 The rotation only lives while you let it, and it yields the moment you decide something else:
 
-- **Stop** ends the turn as `aborted`, and the queued continuation is discarded — nothing restarts behind your back.
+- **`/failover stop`** — the one that actually stops a runaway rotation: aborts the running turn *and* clears the messages already queued in the host inbox. `/failover stop all` does it for every live session.
+- **Stop button** ends the turn as `aborted`, and the queued continuation is discarded — nothing restarts behind your back.
 - **Typing your own message first** discards the continuation: your objective wins, not the borrowed one.
 - **Input you already queued** makes the plugin skip its insertion instead of racing yours into the same turn.
 - `/failover pause` stops switching and resuming for this session, `/failover resume` turns it back on, and `/failover status` prints the state, the current route, the next candidate and the switch count.
+- `startPaused: true` loads the plugin already paused, so nothing rotates until you explicitly resume.
+
+`pause` alone cannot rescue a rotation that is already running: it only blocks *future* deliveries, while a
+continuation already spliced into `next-turn` will be claimed by the host. Only `stop` (or `cancel()`)
+clears that queue.
 
 While an automatically resumed turn is running the composer still treats input as busy — that is the host's
 `ui-conversation` behaviour, not this plugin's. Press **Stop** (or `/failover pause`) first when you want to
@@ -179,10 +185,15 @@ claim 排队中的 follow-up，消息否则会一直躺在收件箱里，直到�
 
 轮转只在你允许的范围内存在，你一表态它就让位：
 
+- **`/failover stop`**：真正能止住跑飞轮转的那一条——中止正在跑的这一轮，**并且**清空已经排进宿主队列的消息。`/failover stop all` 一次停掉所有 live 会话。
 - **按停止**：这一轮以 `aborted` 收尾，排队中的续跑消息被丢弃——不会再在你背后起新轮。
 - **你先发自己的消息**：续跑被丢弃，你的目标优先，旧目标不会顶上来。
 - **你已经排队了输入**：插件直接跳过投递，而不是把它和你的指令塞进同一轮。
 - `/failover pause` 让本会话停止切换与续跑，`/failover resume` 恢复，`/failover status` 打印状态、当前路由、下一个候选与已切换次数。
+- `startPaused: true` 装载即暂停，除非你显式 `resume`，否则不轮转。
+
+单靠 `pause` 救不回已经在跑的轮转：它只拦**未来**的投递，而已经 splice 进 `next-turn` 的续跑消息
+照样会被宿主 claim。只有 `stop`（也就是 `cancel()`）能把那条队列清掉。
 
 自动续跑的那一轮正在跑时，输入框仍然按「忙碌」处理——那是宿主 `ui-conversation` 的行为，不是本插件。
 想立刻接管，先按**停止**（或 `/failover pause`）。
