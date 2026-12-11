@@ -1,0 +1,48 @@
+# dsh-model-failover — quota-exhausted model switch (rotating)
+#
+# One Host row. No Client half, no services, no credentials.
+#
+# 候补语义（默认值即可用）：
+#   1. chain 非空 —— 按书写顺序取；chain 为空 —— 用「会话模型选择器里的那份目录」：
+#      provider 注册顺序 + 每个 provider 自己的模型顺序，不做任何重排；
+#   2. 取当前模型下面那一行，走到末尾环状回第一条；
+#   3. 当前模型不在候选池里（例如当前就是 dsh 账号模型）—— 取候选池第一条；
+#   4. **整池扫完一遍后会从头再来**：下一个模型也额度用尽时继续切，不停止（cycle: true）。
+#
+# 默认只切「自定义模型」：deepseek-account（账号登录）与 deepseek-official（官方 API key）
+# 被排除；onlyConfigurable 再收一层，只保留在「设置 → 模型」里添加的 provider。
+#
+# 可调项（全部可选）：
+#   chain: []                    # 显式候补顺序，元素为 { provider, model, reasoningEffort? } 或 "provider/model"
+#   autoDiscover: true           # chain 为空时枚举目录
+#   onlyConfigurable: true       # 只保留 listConfigurableProviders() 里的 provider（设置页添加的）
+#   excludeProviders: [...]      # 默认 ['deepseek-account', 'deepseek-official']
+#   includeProviders: []         # 非空时作为白名单，覆盖 exclude 与 onlyConfigurable
+#   cycle: true                  # 整池试完一遍后从头再来；false = 试完即停
+#   autoContinue: true           # 切换后写入续跑消息并唤醒下一轮
+#   triggerCodes: [...]          # 覆盖额度类失败码（QUOTA / ACCOUNT_QUOTA / ...）
+#   triggerPattern: '额度|quota' # 覆盖失败文案匹配；false = 只按码判断
+#   continueText: '...'          # 第一遍续跑消息正文（第二遍起用短文案）
+#   cooldownMs: 0                # 两次切换的最小间隔；额度失败是毫秒级，默认不留空档
+#   maxSwitchesPerSession: 60    # 单 Session 上限；0 = 不限（会一直轮转）
+#   discoverTimeoutMs: 2500      # 单次目录枚举超时（并行）
+#   discoveryCacheMs: 60000      # 目录缓存
+#
+# 显式链示例（provider 与 model 之间可用 / 或 ::）：
+#   chain:
+#     - vendor-a/chat-large
+#     - vendor-b/chat-large
+#     - provider: vendor-c
+#       model: chat-large
+#       reasoningEffort: high
+- insert:
+    - id: model-failover
+      name: '@local/model-failover'
+      config:
+        chain: []
+        autoDiscover: true
+        onlyConfigurable: true
+        cycle: true
+        autoContinue: true
+        cooldownMs: 0
+        maxSwitchesPerSession: 60

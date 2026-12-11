@@ -1,0 +1,416 @@
+/**
+ * Unit checks for @local/model-failover.
+ *
+ * The plugin touches three harness surfaces — the `agent/request-error`
+ * waterfall, the `agent/status` feed, and `session/event` — so a fake context
+ * plus a fake agent exercises every decision path without booting a Harness.
+ *
+ * The wake-up path matters: a turn that ends by throwing parks the driver at
+ * idle without claiming the inbox, so the continuation is delivered on the
+ * idle transition (`agent/status`), never during the running turn.
+ *
+ * Run: node tools/test-failover.mjs
+ */
+import assert from 'node:assert/strict'
+import { apply } from '../index.js'
+
+function harness(config) {
+  const listeners = new Map()
+  const ctx = {
+    on(event, handler) {
+      listeners.set(event, handler)
+      return () => listeners.delete(event)
+    },
+    effect(callback) {
+      callback()
+      return () => {}
+    },
+    get(service) {
+      return ctx.services?.[service]
+    },
+    logger: { info() {}, warn() {} },
+    services: {},
+  }
+  apply(ctx, config)
+  const requestError = listeners.get('agent/request-error')
+  const status = listeners.get('agent/status')
+  assert.equal(typeof requestError, 'function', 'agent/request-error listener must be installed')
+  assert.equal(typeof status, 'function', 'agent/status listener must be installed')
+  return { ctx, requestError, status, listeners }
+}
+
+function fakeAgent(current, id = 'session-1') {
+  const selected = []
+  const followups = []
+  return {
+    id,
+    session: { id },
+    model: {
+      current: () => current,
+      select(route) { selected.push(route) },
+    },
+    followup(message) { followups.push(message) },
+    selected,
+    followups,
+  }
+}
+
+/** Simulate the driver converging: the turn threw, the loop parks at idle. */
+function converge(status, agent, state = 'idle') {
+  status({ agent, status: state })
+}
+
+const quotaFailure = { code: 'QUOTA', message: 'insufficient quota for this account' }
+const chineseQuotaFailure = { code: 'UNKNOWN', message: '当前请求的额度已用尽' }
+const signal = () => new AbortController().signal
+
+async function fail(requestError, agent, failure, position = {}) {
+  return requestError(
+    { agent, turn: position.turn ?? 1, step: position.step ?? 1, provider: position.provider ?? 'x', failure, signal: signal() },
+    async () => undefined,
+  )
+}
+
+async function caseSwitchOnCode() {
+  const { requestError, status } = harness({
+    chain: [{ provider: 'a', model: 'm1' }, { provider: 'b', model: 'm2' }],
+    cooldownMs: 0,
+  })
+  const agent = fakeAgent({ provider: 'a', model: 'm1' })
+  let nextCalls = 0
+  const action = await requestError(
+    { agent, turn: 1, step: 1, provider: 'a', failure: quotaFailure, signal: signal() },
+    async () => { nextCalls += 1; return { kind: 'retry' } },
+  )
+  assert.equal(action, undefined, 'terminal so the failed step keeps its route')
+  assert.equal(nextCalls, 0, 'downstream retry must not run after a switch')
+  assert.deepEqual(agent.selected, [{ provider: 'b', model: 'm2' }])
+  assert.equal(agent.followups.length, 0, 'nothing may enter the inbox while the turn is still running')
+
+  converge(status, agent, 'running')
+  assert.equal(agent.followups.length, 0, 'a running status is not a wake point')
+
+  converge(status, agent)
+  assert.equal(agent.followups.length, 1, 'the idle transition delivers exactly one continuation')
+  const message = agent.followups[0]
+  assert.equal(message.role, 'user')
+  assert.equal(message.source.kind, 'user')
+  assert.match(message.content[0].text, /\[model failover\] a\/m1 → b\/m2/)
+  assert.ok(Object.isFrozen(message), 'queued message stays immutable')
+
+  converge(status, agent)
+  assert.equal(agent.followups.length, 1, 'a second idle transition must not duplicate it')
+}
+
+async function caseChineseWording() {
+  const { requestError, status } = harness({
+    chain: [{ provider: 'x', model: 'main' }, { provider: 'y', model: 'backup' }],
+    cooldownMs: 0,
+  })
+  const agent = fakeAgent({ provider: 'x', model: 'main' })
+  await fail(requestError, agent, chineseQuotaFailure, { provider: 'x' })
+  converge(status, agent)
+  assert.deepEqual(agent.selected, [{ provider: 'y', model: 'backup' }], '中文额度文案同样触发')
+  assert.equal(agent.followups.length, 1)
+}
+
+async function caseNonQuotaUntouched() {
+  const { requestError, status } = harness({
+    chain: [{ provider: 'a', model: 'm1' }, { provider: 'b', model: 'm2' }],
+    cooldownMs: 0,
+  })
+  const agent = fakeAgent({ provider: 'a', model: 'm1' })
+  let nextCalls = 0
+  const action = await requestError(
+    { agent, turn: 1, step: 1, provider: 'a', failure: { code: 'RATE_LIMIT', message: 'slow down' }, signal: signal() },
+    async () => { nextCalls += 1; return { kind: 'retry' } },
+  )
+  converge(status, agent)
+  assert.deepEqual(action, { kind: 'retry' })
+  assert.equal(nextCalls, 1)
+  assert.equal(agent.selected.length, 0)
+  assert.equal(agent.followups.length, 0)
+}
+
+async function caseNoCandidate() {
+  const { requestError, status } = harness({
+    chain: [{ provider: 'a', model: 'm1' }],
+    autoDiscover: false,
+    cooldownMs: 0,
+  })
+  const agent = fakeAgent({ provider: 'a', model: 'm1' })
+  let nextCalls = 0
+  await requestError(
+    { agent, turn: 1, step: 1, provider: 'a', failure: quotaFailure, signal: signal() },
+    async () => { nextCalls += 1; return undefined },
+  )
+  converge(status, agent)
+  assert.equal(nextCalls, 1, 'without a candidate the failure stays owned by the loop')
+  assert.equal(agent.selected.length, 0)
+  assert.equal(agent.followups.length, 0)
+}
+
+/** A catalog shaped like the real profile: account route first, then custom providers. */
+function catalogLlm({ configurable = ['customA', 'customB'], models = {} } = {}) {
+  return {
+    async listProviders() {
+      return [{ id: 'deepseek-account' }, { id: 'deepseek-official' }, { id: 'customA' }, { id: 'customB' }]
+    },
+    async listConfigurableProviders() {
+      return configurable.map(provider => ({ provider }))
+    },
+    async listModels(provider) {
+      if (models[provider] !== undefined) return models[provider]
+      throw new Error(`provider "${provider}" is unavailable`)
+    },
+  }
+}
+
+async function caseSkipsAccountRoutes() {
+  const { ctx, requestError, status } = harness({ cooldownMs: 0 })
+  ctx.services.llm = catalogLlm({
+    models: {
+      'deepseek-account': [{ id: 'account-large' }, { id: 'account-small' }],
+      'deepseek-official': [{ id: 'official-chat' }],
+      customA: [{ id: 'a-1' }, { id: 'a-2' }],
+      customB: [{ id: 'b-1' }],
+    },
+  })
+  const agent = fakeAgent({ provider: 'deepseek-account', model: 'account-large' })
+  await fail(requestError, agent, quotaFailure, { provider: 'deepseek-account' })
+  converge(status, agent)
+  assert.deepEqual(agent.selected, [{ provider: 'customA', model: 'a-1' }],
+    '账号模型额度用尽时落到第一个自定义模型，不是账号组里的下一个，也不是官方路由')
+}
+
+async function caseNextRowInSelectorOrder() {
+  const { ctx, requestError, status } = harness({ cooldownMs: 0 })
+  ctx.services.llm = catalogLlm({
+    models: {
+      'deepseek-account': [{ id: 'account-large' }],
+      'deepseek-official': [{ id: 'official-chat' }],
+      customA: [{ id: 'a-1' }, { id: 'a-2' }, { id: 'a-3' }],
+      customB: [{ id: 'b-1' }],
+    },
+  })
+  const agent = fakeAgent({ provider: 'customA', model: 'a-2' })
+  await fail(requestError, agent, quotaFailure, { provider: 'customA' })
+  converge(status, agent)
+  assert.deepEqual(agent.selected, [{ provider: 'customA', model: 'a-3' }],
+    '就是模型列表里当前项下面的那一行，不跨到别的 provider')
+}
+
+async function caseWrapsAtPoolEnd() {
+  const { ctx, requestError, status } = harness({ cooldownMs: 0 })
+  ctx.services.llm = catalogLlm({
+    models: {
+      'deepseek-account': [{ id: 'account-large' }],
+      'deepseek-official': [{ id: 'official-chat' }],
+      customA: [{ id: 'a-1' }],
+      customB: [{ id: 'b-1' }],
+    },
+  })
+  const agent = fakeAgent({ provider: 'customB', model: 'b-1' })
+  await fail(requestError, agent, quotaFailure, { provider: 'customB' })
+  converge(status, agent)
+  assert.deepEqual(agent.selected, [{ provider: 'customA', model: 'a-1' }],
+    '走到列表末尾后环状回到第一个自定义模型')
+}
+
+async function caseOnlyConfigurable() {
+  const { ctx, requestError, status } = harness({ cooldownMs: 0 })
+  ctx.services.llm = catalogLlm({
+    configurable: ['customB'],
+    models: {
+      'deepseek-account': [{ id: 'account-large' }],
+      'deepseek-official': [{ id: 'official-chat' }],
+      customA: [{ id: 'a-1' }],
+      customB: [{ id: 'b-1' }],
+    },
+  })
+  const agent = fakeAgent({ provider: 'customA', model: 'a-1' })
+  await fail(requestError, agent, quotaFailure, { provider: 'customA' })
+  converge(status, agent)
+  assert.deepEqual(agent.selected, [{ provider: 'customB', model: 'b-1' }],
+    'onlyConfigurable 只保留设置里添加的 provider')
+}
+
+async function caseIncludeProvidersWins() {
+  const { ctx, requestError, status } = harness({ chain: [], includeProviders: ['customB'], cooldownMs: 0 })
+  ctx.services.llm = catalogLlm({
+    models: {
+      'deepseek-account': [{ id: 'account-large' }],
+      'deepseek-official': [{ id: 'official-chat' }],
+      customA: [{ id: 'a-1' }],
+      customB: [{ id: 'b-1' }],
+    },
+  })
+  const agent = fakeAgent({ provider: 'customA', model: 'a-1' })
+  await fail(requestError, agent, quotaFailure, { provider: 'customA' })
+  converge(status, agent)
+  assert.deepEqual(agent.selected, [{ provider: 'customB', model: 'b-1' }], 'includeProviders 作为白名单')
+}
+
+async function caseChainKeepsItsOwnOrder() {
+  const { requestError, status } = harness({
+    chain: ['vendor-b/chat-large', 'vendor-c/chat-large'],
+    cooldownMs: 0,
+  })
+  const agent = fakeAgent({ provider: 'vendor-a', model: 'chat-large' })
+  await fail(requestError, agent, quotaFailure, { provider: 'vendor-a' })
+  converge(status, agent)
+  assert.deepEqual(agent.selected, [{ provider: 'vendor-b', model: 'chat-large' }],
+    '显式 chain 按书写顺序取第一个未试过的')
+}
+
+async function caseCyclesAfterPoolExhausted() {
+  const { requestError, status } = harness({
+    chain: [{ provider: 'a', model: 'm1' }, { provider: 'b', model: 'm2' }],
+    cooldownMs: 0,
+  })
+  const agent = fakeAgent({ provider: 'a', model: 'm1' })
+  await fail(requestError, agent, quotaFailure)
+  converge(status, agent)
+  // The second model is exhausted too: the rotation must wrap, not stop.
+  agent.model.current = () => ({ provider: 'b', model: 'm2' })
+  await fail(requestError, agent, quotaFailure, { turn: 2 })
+  converge(status, agent)
+  assert.deepEqual(agent.selected, [{ provider: 'b', model: 'm2' }, { provider: 'a', model: 'm1' }],
+    '第二名也空时回到第一名，继续循环')
+  assert.equal(agent.followups.length, 2, '每次切换都投一条续跑')
+}
+
+async function caseCycleRepeatsAcrossPasses() {
+  const { requestError, status } = harness({
+    chain: ['a/m1', 'b/m2'],
+    cooldownMs: 0,
+  })
+  const agent = fakeAgent({ provider: 'a', model: 'm1' })
+  const order = [
+    { provider: 'b', model: 'm2' },
+    { provider: 'a', model: 'm1' },
+    { provider: 'b', model: 'm2' },
+  ]
+  for (let index = 0; index < order.length; index += 1) {
+    await fail(requestError, agent, quotaFailure, { turn: index + 1 })
+    converge(status, agent)
+    agent.model.current = () => order[index]
+  }
+  assert.deepEqual(agent.selected, order, 'a→b→a→b 连续循环')
+  assert.equal(agent.followups.length, 3)
+}
+
+async function caseSingleRouteDoesNotSpin() {
+  const { requestError, status } = harness({ chain: [{ provider: 'a', model: 'm1' }], cooldownMs: 0 })
+  const agent = fakeAgent({ provider: 'a', model: 'm1' })
+  let nextCalls = 0
+  await requestError(
+    { agent, turn: 1, step: 1, provider: 'a', failure: quotaFailure, signal: signal() },
+    async () => { nextCalls += 1; return undefined },
+  )
+  converge(status, agent)
+  assert.equal(nextCalls, 1, '只有一个候选且就是当前模型时不能原地打转')
+  assert.equal(agent.followups.length, 0)
+}
+
+async function caseCycleDisabledStops() {
+  const { requestError, status } = harness({
+    chain: [{ provider: 'a', model: 'm1' }, { provider: 'b', model: 'm2' }],
+    cycle: false,
+    cooldownMs: 0,
+  })
+  const agent = fakeAgent({ provider: 'a', model: 'm1' })
+  await fail(requestError, agent, quotaFailure)
+  converge(status, agent)
+  agent.model.current = () => ({ provider: 'b', model: 'm2' })
+  let nextCalls = 0
+  await requestError(
+    { agent, turn: 2, step: 1, provider: 'b', failure: quotaFailure, signal: signal() },
+    async () => { nextCalls += 1; return undefined },
+  )
+  converge(status, agent)
+  assert.equal(nextCalls, 1, 'cycle: false 时试完即停')
+  assert.deepEqual(agent.selected, [{ provider: 'b', model: 'm2' }])
+}
+
+async function caseUnlimitedSwitches() {
+  const { requestError, status } = harness({
+    chain: ['a/m1', 'b/m2'],
+    cooldownMs: 0,
+    maxSwitchesPerSession: 0,
+  })
+  const agent = fakeAgent({ provider: 'a', model: 'm1' })
+  for (let index = 0; index < 6; index += 1) {
+    await fail(requestError, agent, quotaFailure, { turn: index + 1 })
+    converge(status, agent)
+    agent.model.current = () => agent.selected[agent.selected.length - 1]
+  }
+  assert.equal(agent.selected.length, 6, 'maxSwitchesPerSession: 0 表示不限次')
+}
+
+async function caseCompletedTurnResets() {
+  const { requestError, status, listeners } = harness({
+    chain: [{ provider: 'a', model: 'm1' }, { provider: 'b', model: 'm2' }],
+    cooldownMs: 0,
+  })
+  const sessionEvent = listeners.get('session/event')
+  assert.equal(typeof sessionEvent, 'function')
+  const agent = fakeAgent({ provider: 'a', model: 'm1' })
+  await fail(requestError, agent, quotaFailure)
+  converge(status, agent)
+  sessionEvent({ id: 'session-1' }, { type: 'turn/end', data: { reason: { kind: 'completed' } } })
+  agent.model.current = () => ({ provider: 'b', model: 'm2' })
+  await fail(requestError, agent, quotaFailure, { turn: 2 })
+  converge(status, agent)
+  assert.deepEqual(agent.selected, [{ provider: 'b', model: 'm2' }, { provider: 'a', model: 'm1' }], '重置后可以再切回 A')
+  assert.equal(agent.followups.length, 2, '两轮失败各投一条续跑')
+}
+
+async function caseTwoSessionsIndependent() {
+  const { requestError, status } = harness({
+    chain: [{ provider: 'a', model: 'm1' }, { provider: 'b', model: 'm2' }],
+    cooldownMs: 0,
+  })
+  const first = fakeAgent({ provider: 'a', model: 'm1' }, 'session-A')
+  const second = fakeAgent({ provider: 'a', model: 'm1' }, 'session-B')
+  await fail(requestError, first, quotaFailure)
+  converge(status, first)
+  assert.equal(first.followups.length, 1, 'A 拿到自己的续跑')
+  assert.equal(second.followups.length, 0, 'B 不会被 A 的切换牵连')
+  converge(status, second)
+  assert.equal(second.followups.length, 0, 'B 没有等待投递的消息')
+}
+
+const cases = [
+  ['switch on QUOTA, deliver on idle, once', caseSwitchOnCode],
+  ['match Chinese 额度 wording', caseChineseWording],
+  ['leave non-quota failures to the retry policy', caseNonQuotaUntouched],
+  ['give up when no candidate remains', caseNoCandidate],
+  ['never land on the dsh account route', caseSkipsAccountRoutes],
+  ['switch to the row below the failed model', caseNextRowInSelectorOrder],
+  ['wrap to the first custom model at the end', caseWrapsAtPoolEnd],
+  ['onlyConfigurable keeps configured providers', caseOnlyConfigurable],
+  ['includeProviders acts as an allowlist', caseIncludeProvidersWins],
+  ['explicit chain keeps its own order', caseChainKeepsItsOwnOrder],
+  ['cycle back after the pool is exhausted', caseCyclesAfterPoolExhausted],
+  ['keep cycling across passes', caseCycleRepeatsAcrossPasses],
+  ['a single candidate does not spin', caseSingleRouteDoesNotSpin],
+  ['cycle: false stops once everything is tried', caseCycleDisabledStops],
+  ['maxSwitchesPerSession: 0 is unlimited', caseUnlimitedSwitches],
+  ['a completed turn resets the accounting', caseCompletedTurnResets],
+  ['two sessions keep independent accounting', caseTwoSessionsIndependent],
+]
+
+let failed = 0
+for (const [label, run] of cases) {
+  try {
+    await run()
+    console.log(`ok   ${label}`)
+  } catch (error) {
+    failed += 1
+    console.log(`FAIL ${label}`)
+    console.log(error)
+  }
+}
+console.log(failed === 0 ? `\nall ${cases.length} checks passed` : `\n${failed} of ${cases.length} checks failed`)
+process.exitCode = failed === 0 ? 0 : 1

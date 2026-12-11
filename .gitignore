@@ -1,0 +1,5 @@
+node_modules/
+*.log
+*.zstd
+.DS_Store
+Thumbs.db

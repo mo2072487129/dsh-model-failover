@@ -1,0 +1,57 @@
+{
+  "name": "@local/model-failover",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Keep a DeepSeek Harness session going when the model's quota runs out: switch to the next custom model (rolling through the list) and continue the same objective.",
+  "exports": {
+    ".": "./index.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "docs",
+    "tools",
+    "scripts",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE",
+    "icon.svg"
+  ],
+  "keywords": [
+    "deepseek-harness",
+    "dsh",
+    "dsh-plugin",
+    "dsh-bundle",
+    "model-failover",
+    "quota",
+    "failover",
+    "llm-router"
+  ],
+  "license": "MIT",
+  "author": "dsh-model-failover contributors",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mo2072487129/dsh-model-failover.git"
+  },
+  "homepage": "https://github.com/mo2072487129/dsh-model-failover#readme",
+  "bugs": {
+    "url": "https://github.com/mo2072487129/dsh-model-failover/issues"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "check": "node --check index.js",
+    "test": "node tools/test-failover.mjs"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

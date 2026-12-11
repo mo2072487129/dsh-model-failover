@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Model failover",
+    "description": "When a model request fails because the quota or balance is exhausted, switch this session to the next configured model and continue the same objective instead of ending the turn.",
+    "detail": "docs/DETAIL.md"
+  }
+}
