@@ -40,6 +40,21 @@
 
 两种来源都不含插件自己编的模型名，全部来自已挂载的适配器。
 
+## 用户意图优先
+
+续跑消息只在「这是插件该做的事」时才投递，四条判据全部来自会话日志与会话状态：
+
+| 场景 | 判据 | 结果 |
+|---|---|---|
+| 用户按停止 | `turn/end` 的 `reason.kind === 'aborted'` | 丢弃 pending，不再起新轮 |
+| 用户自己先发了话 | `user/message` 且 `source.kind === 'user'` 且 `seq > pendingSince` | 丢弃 pending，用户目标优先 |
+| 用户已排队输入 | `agent.inbox.hasPending === true`（idle 时） | 不插队，交给用户消息 |
+| 用户显式暂停 | `/failover pause` → per-session `paused` | 既不切也不续，`/failover resume` 恢复 |
+
+`plugin:*` 注入（例如 work-reminder、runtime-context）**不**算用户决定：它们的 `source.kind` 不是 `user`，不会打断续跑。
+
+只有 `reason.kind === 'error'` 的 turn 才保留 pending——这正是续跑存在的理由；`completed`、`blocked`、`max-tokens`、`aborted` 一律丢弃。
+
 ## 配置项
 
 写在 `cordis.patch.yml` 的这一行 `config` 下（见包内 `cordis.patch.yml` 注释示例）：

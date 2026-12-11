@@ -14,7 +14,7 @@
 import assert from 'node:assert/strict'
 import { apply } from '../index.js'
 
-function harness(config) {
+function harness(config, services = {}) {
   const listeners = new Map()
   const ctx = {
     on(event, handler) {
@@ -29,7 +29,7 @@ function harness(config) {
       return ctx.services?.[service]
     },
     logger: { info() {}, warn() {} },
-    services: {},
+    services: { ...services },
   }
   apply(ctx, config)
   const requestError = listeners.get('agent/request-error')
@@ -49,6 +49,7 @@ function fakeAgent(current, id = 'session-1') {
       current: () => current,
       select(route) { selected.push(route) },
     },
+    inbox: { hasPending: false },
     followup(message) { followups.push(message) },
     selected,
     followups,
@@ -381,6 +382,86 @@ async function caseTwoSessionsIndependent() {
   assert.equal(second.followups.length, 0, 'B 没有等待投递的消息')
 }
 
+async function caseUserStopCancelsContinuation() {
+  const { requestError, status, listeners } = harness({
+    chain: ['a/m1', 'b/m2'],
+    cooldownMs: 0,
+  })
+  const sessionEvent = listeners.get('session/event')
+  const agent = fakeAgent({ provider: 'a', model: 'm1' })
+  await fail(requestError, agent, quotaFailure)
+  // The user pressed stop: the turn ends aborted, not error.
+  sessionEvent({ id: 'session-1' }, { type: 'turn/end', seq: 10, data: { reason: { kind: 'aborted', reason: { kind: 'user' } } } })
+  converge(status, agent)
+  assert.equal(agent.selected.length, 1, '模型切换照旧发生')
+  assert.equal(agent.followups.length, 0, '用户已停止，就绝不能再自动起一轮')
+}
+
+async function caseUserInputWinsOverContinuation() {
+  const { requestError, status, listeners } = harness({
+    chain: ['a/m1', 'b/m2'],
+    cooldownMs: 0,
+  })
+  const sessionEvent = listeners.get('session/event')
+  const agent = fakeAgent({ provider: 'a', model: 'm1' })
+  await fail(requestError, agent, quotaFailure)
+  sessionEvent({ id: 'session-1' }, { type: 'turn/end', seq: 10, data: { reason: { kind: 'error', error: { code: 'QUOTA' } } } })
+  // The user typed their own instruction before the driver went idle.
+  sessionEvent({ id: 'session-1' }, { type: 'user/message', seq: 11, data: { source: { kind: 'user' }, content: [{ type: 'text', text: '换个目标' }] } })
+  converge(status, agent)
+  assert.equal(agent.followups.length, 0, '用户自己发了话，旧目标的续跑必须让位')
+}
+
+async function casePluginInjectionDoesNotCancel() {
+  const { requestError, status, listeners } = harness({
+    chain: ['a/m1', 'b/m2'],
+    cooldownMs: 0,
+  })
+  const sessionEvent = listeners.get('session/event')
+  const agent = fakeAgent({ provider: 'a', model: 'm1' })
+  await fail(requestError, agent, quotaFailure)
+  sessionEvent({ id: 'session-1' }, { type: 'turn/end', seq: 10, data: { reason: { kind: 'error', error: { code: 'QUOTA' } } } })
+  sessionEvent({ id: 'session-1' }, { type: 'user/message', seq: 11, data: { source: { kind: 'plugin:xiaochuan-armor' }, content: [{ type: 'text', text: '[work-reminder]' }] } })
+  converge(status, agent)
+  assert.equal(agent.followups.length, 1, '插件注入（提醒/上下文）不算用户决定，不打断续跑')
+}
+
+async function caseQueuedInputSkipsContinuation() {
+  const { requestError, status } = harness({ chain: ['a/m1', 'b/m2'], cooldownMs: 0 })
+  const agent = fakeAgent({ provider: 'a', model: 'm1' })
+  agent.inbox.hasPending = true
+  await fail(requestError, agent, quotaFailure)
+  converge(status, agent)
+  assert.equal(agent.followups.length, 0, '用户已排队消息时不再插队，避免两条指令混进同一轮')
+}
+
+async function casePausedSessionDoesNothing() {
+  const registered = []
+  const { requestError, status } = harness(
+    { chain: ['a/m1', 'b/m2'], cooldownMs: 0 },
+    { commands: { register(definition) { registered.push(definition); return () => {} } } },
+  )
+  const command = registered.find(definition => definition.name === 'failover')
+  assert.ok(command, '/failover 命令已注册')
+  const agent = fakeAgent({ provider: 'a', model: 'm1' })
+
+  const pause = await command.handler({ agent, rawInput: ' pause' })
+  assert.equal(pause.kind, 'success')
+  await fail(requestError, agent, quotaFailure)
+  converge(status, agent)
+  assert.equal(agent.selected.length, 0, '暂停后不再切换模型')
+  assert.equal(agent.followups.length, 0, '暂停后不再自动续跑')
+
+  const view = await command.handler({ agent, rawInput: 'status' })
+  assert.match(view.text, /paused/)
+
+  const resume = await command.handler({ agent, rawInput: 'resume' })
+  assert.equal(resume.kind, 'success')
+  await fail(requestError, agent, quotaFailure, { turn: 2 })
+  converge(status, agent)
+  assert.equal(agent.selected.length, 1, '恢复后重新开始切换')
+}
+
 const cases = [
   ['switch on QUOTA, deliver on idle, once', caseSwitchOnCode],
   ['match Chinese 额度 wording', caseChineseWording],
@@ -399,6 +480,11 @@ const cases = [
   ['maxSwitchesPerSession: 0 is unlimited', caseUnlimitedSwitches],
   ['a completed turn resets the accounting', caseCompletedTurnResets],
   ['two sessions keep independent accounting', caseTwoSessionsIndependent],
+  ['a user stop cancels the continuation', caseUserStopCancelsContinuation],
+  ['user input wins over the continuation', caseUserInputWinsOverContinuation],
+  ['plugin injections do not count as user input', casePluginInjectionDoesNotCancel],
+  ['queued input skips the continuation', caseQueuedInputSkipsContinuation],
+  ['/failover pause stops switching and resuming', casePausedSessionDoesNothing],
 ]
 
 let failed = 0

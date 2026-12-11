@@ -67,6 +67,19 @@ not during the failed turn: a turn that ends by throwing never claims a queued f
 would otherwise sit in the inbox until you typed something. The next turn then runs on the newly selected
 model and carries a built-in `[model changed: A → B]` notice.
 
+### Taking back control
+
+The rotation only lives while you let it, and it yields the moment you decide something else:
+
+- **Stop** ends the turn as `aborted`, and the queued continuation is discarded — nothing restarts behind your back.
+- **Typing your own message first** discards the continuation: your objective wins, not the borrowed one.
+- **Input you already queued** makes the plugin skip its insertion instead of racing yours into the same turn.
+- `/failover pause` stops switching and resuming for this session, `/failover resume` turns it back on, and `/failover status` prints the state, the current route, the next candidate and the switch count.
+
+While an automatically resumed turn is running the composer still treats input as busy — that is the host's
+`ui-conversation` behaviour, not this plugin's. Press **Stop** (or `/failover pause`) first when you want to
+take over immediately.
+
 ### Limits
 
 - Per-session accounting: the tried set and the counter reset on a `completed` turn.
@@ -161,6 +174,18 @@ DeepSeek Harness 的 Host 插件。当一次模型请求因为**额度或余额�
 续跑消息是在 **driver 收敛到 idle 的那一刻**投递的，不在失败的轮次内：错误结束的 turn 永远不会自己
 claim 排队中的 follow-up，消息否则会一直躺在收件箱里，直到你手动再发一句话。随后的新一轮跑在新模型上，
 并带一条内置的 `[model changed: A → B]` 提示。
+
+### 拿回控制权
+
+轮转只在你允许的范围内存在，你一表态它就让位：
+
+- **按停止**：这一轮以 `aborted` 收尾，排队中的续跑消息被丢弃——不会再在你背后起新轮。
+- **你先发自己的消息**：续跑被丢弃，你的目标优先，旧目标不会顶上来。
+- **你已经排队了输入**：插件直接跳过投递，而不是把它和你的指令塞进同一轮。
+- `/failover pause` 让本会话停止切换与续跑，`/failover resume` 恢复，`/failover status` 打印状态、当前路由、下一个候选与已切换次数。
+
+自动续跑的那一轮正在跑时，输入框仍然按「忙碌」处理——那是宿主 `ui-conversation` 的行为，不是本插件。
+想立刻接管，先按**停止**（或 `/failover pause`）。
 
 ### 限制
 

@@ -12,6 +12,12 @@
 # 默认只切「自定义模型」：deepseek-account（账号登录）与 deepseek-official（官方 API key）
 # 被排除；onlyConfigurable 再收一层，只保留在「设置 → 模型」里添加的 provider。
 #
+# 用户优先（都在插件内实现，无需配置）：
+#   - 你按「停止」→ 该轮以 aborted 结束，排队中的续跑直接丢弃，不再自动起轮；
+#   - 失败后你先发了消息 → 续跑丢弃，你的目标优先；
+#   - 你已排队输入 → 插件不插队；
+#   - /failover pause 停用本会话的切换与续跑，/failover resume 恢复，/failover status 看状态。
+#
 # 可调项（全部可选）：
 #   chain: []                    # 显式候补顺序，元素为 { provider, model, reasoningEffort? } 或 "provider/model"
 #   autoDiscover: true           # chain 为空时枚举目录

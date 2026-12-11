@@ -332,7 +332,7 @@ function continuationMessage(route, previous, text, repeat) {
  */
 export function apply(ctx, rawConfig) {
   const config = normalizeConfig(rawConfig)
-  /** @type {Map<string, { attempted: Set<string>, switches: number, lastAt: number }>} */
+  /** @type {Map<string, { attempted: Set<string>, switches: number, lastAt: number, pending: { message: object } | undefined, pendingSince: number, paused: boolean }>} */
   const sessions = new Map()
   const runtime = { llm: undefined, discovery: { at: 0, routes: undefined } }
   let disposed = false
@@ -346,7 +346,7 @@ export function apply(ctx, rawConfig) {
   function stateOf(sessionId) {
     let state = sessions.get(sessionId)
     if (state === undefined) {
-      state = { attempted: new Set(), switches: 0, lastAt: 0, pending: undefined }
+      state = { attempted: new Set(), switches: 0, lastAt: 0, pending: undefined, pendingSince: 0, paused: false }
       if (sessions.size >= MAX_TRACKED_SESSIONS) {
         const oldest = sessions.keys().next()
         if (oldest.done === false) sessions.delete(oldest.value)
@@ -376,6 +376,20 @@ export function apply(ctx, rawConfig) {
     const pending = state?.pending
     if (pending === undefined) return
     state.pending = undefined
+
+    if (state.paused) {
+      logger.info?.(`model-failover: session ${sessionId} is paused; dropped the continuation`)
+      return
+    }
+
+    // Anything the user already queued owns the next turn; inserting now would
+    // put "continue the old objective" in the same batch as their new one.
+    const inbox = agent.inbox
+    if (inbox !== null && typeof inbox === 'object' && inbox.hasPending === true) {
+      logger.info?.(`model-failover: session ${sessionId} already has pending user input; dropped the continuation`)
+      return
+    }
+
     try {
       if (typeof agent.followup !== 'function') throw new Error('agent.followup is unavailable')
       agent.followup(pending.message)
@@ -399,6 +413,7 @@ export function apply(ctx, rawConfig) {
     if (sessionId === undefined) return next()
 
     const state = stateOf(sessionId)
+    if (state.paused) return next()
     if (config.maxSwitchesPerSession > 0 && state.switches >= config.maxSwitchesPerSession) {
       warn(`session ${sessionId} reached maxSwitchesPerSession=${config.maxSwitchesPerSession}; leaving the failure terminal`)
       return next()
@@ -490,14 +505,41 @@ export function apply(ctx, rawConfig) {
   }, { prepend: true })
 
   const disposeSessionEvent = ctx.on('session/event', (session, event) => {
-    if (event?.type !== 'turn/end') return
     const sessionId = session?.id
     if (typeof sessionId !== 'string') return
-    if (event.data?.reason?.kind === 'completed') {
-      sessions.delete(sessionId)
+    const state = sessions.get(sessionId)
+    if (state === undefined) return
+
+    if (event?.type === 'turn/end') {
+      const kind = event.data?.reason?.kind
+      if (state.pending !== undefined) {
+        if (kind === 'error') {
+          // The provider killed the turn: this is the case the continuation exists for.
+          state.pendingSince = event.seq
+        } else {
+          // The user stopped the turn, or it finished/blocked/max-tokens. Resuming
+          // the borrowed objective afterwards would override that decision.
+          state.pending = undefined
+          logger.info?.(`model-failover: dropped the continuation for session ${sessionId} (turn ended ${kind ?? 'unknown'})`)
+        }
+      }
+      if (kind === 'completed') {
+        sessions.delete(sessionId)
+        return
+      }
+      if (sessions.size > MAX_TRACKED_SESSIONS) sessions.delete(sessionId)
       return
     }
-    if (sessions.size > MAX_TRACKED_SESSIONS) sessions.delete(sessionId)
+
+    if (event?.type === 'user/message' && state.pending !== undefined) {
+      const source = event.data?.source
+      // `plugin:*` injections (reminders, context) are not the user deciding
+      // anything; only a real user turn takes priority over the continuation.
+      if (source?.kind === 'user' && event.seq > state.pendingSince) {
+        state.pending = undefined
+        logger.info?.(`model-failover: user input arrived before the continuation; dropped it for session ${sessionId}`)
+      }
+    }
   })
 
   // A turn that ended by throwing parks the driver at idle without claiming the
@@ -509,11 +551,83 @@ export function apply(ctx, rawConfig) {
     flushPending(agent)
   })
 
+  /**
+   * `/failover [status|pause|resume]` — the explicit brake a user reaches for
+   * when the rotation itself becomes the problem.
+   */
+  function installCommand() {
+    let commands
+    try {
+      commands = typeof ctx.get === 'function' ? ctx.get('commands') : undefined
+    } catch {
+      commands = undefined
+    }
+    if (commands === null || typeof commands !== 'object' || typeof commands.register !== 'function') {
+      return () => {}
+    }
+    return commands.register({
+      name: 'failover',
+      description: 'Quota failover for this session: /failover [status|pause|resume]',
+      handler: async ({ agent, rawInput }) => {
+        const sessionId = typeof agent?.id === 'string' ? agent.id : undefined
+        if (sessionId === undefined) return { kind: 'error', text: 'model-failover: this agent has no session id' }
+        const state = stateOf(sessionId)
+        const verb = String(rawInput ?? '').trim().toLowerCase()
+
+        if (verb === 'pause' || verb === 'off' || verb === 'stop') {
+          state.paused = true
+          state.pending = undefined
+          return { kind: 'success', text: 'model-failover: paused — this session will not switch models or resume on its own' }
+        }
+        if (verb === 'resume' || verb === 'on' || verb === 'start') {
+          state.paused = false
+          return { kind: 'success', text: 'model-failover: active again' }
+        }
+        if (verb.length > 0 && verb !== 'status') {
+          return { kind: 'error', text: 'usage: /failover [status|pause|resume]' }
+        }
+
+        let current
+        try {
+          current = typeof agent.model?.current === 'function' ? agent.model.current() : undefined
+        } catch {
+          current = undefined
+        }
+        try {
+          runtime.llm = typeof ctx.get === 'function' ? ctx.get('llm') : undefined
+        } catch {
+          runtime.llm = undefined
+        }
+        let pool = []
+        try {
+          pool = await resolvePool(config, runtime)
+        } catch {
+          pool = []
+        }
+        const next = pickNext(pool, current, state.attempted)
+        const cap = config.maxSwitchesPerSession > 0 ? `${state.switches} / ${config.maxSwitchesPerSession}` : `${state.switches} (unlimited)`
+        return {
+          kind: 'success',
+          text: [
+            `model-failover: ${state.paused ? 'paused' : 'active'}`,
+            `switches: ${cap}`,
+            `current: ${current === undefined ? 'unknown' : routeLabel(current)}`,
+            `next: ${next === undefined ? 'none' : routeLabel(next)}`,
+            `candidates: ${pool.length}`,
+          ].join('\n'),
+        }
+      },
+    })
+  }
+
+  const disposeCommand = installCommand()
+
   ctx.effect(() => () => {
     disposed = true
     disposeRequestError()
     disposeSessionEvent()
     disposeStatus()
+    disposeCommand()
     sessions.clear()
   }, 'model-failover: release failover listeners')
 }

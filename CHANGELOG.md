@@ -1,9 +1,21 @@
 # Changelog
 
-## Unreleased
+## 1.1.0 — 2026-12-11
 
-- README 改为中英双语：单文件，顶部语言切换（English / 简体中文），两段内容等价。
-- README 与发布流程里的占位符改为 `YOUR_ACCOUNT`，不再使用尖括号写法（尖括号会被 Markdown 当成 HTML 标签，也会被 PowerShell 当成重定向运算符）。
+把「用户的决定」接进续跑判定，修掉自动续跑压过用户操作的问题。
+
+- **按停止即停**：`turn/end` 为 `aborted` 时丢弃排队中的续跑，不再在你背后起新轮。
+- **你的消息优先**：失败之后你若先发了消息（`user/message` 且 `source.kind === 'user'`，seq 晚于失败的 `turn/end`），续跑被丢弃，旧目标不会顶掉新目标。
+- **不插队**：driver 回到 idle 时若 `agent.inbox.hasPending`，跳过投递，避免两条指令混进同一轮。
+- **`/failover` 命令**：`status` 打印状态/当前路由/下一个候选/已切换次数，`pause` 停止本会话的切换与续跑，`resume` 恢复。
+- 只有 `reason.kind === 'error'` 的 turn 保留续跑；`completed`、`blocked`、`max-tokens`、`aborted` 一律丢弃。
+- 插件注入（`source.kind` 为 `plugin:*`）不视为用户输入，不打断续跑；两类新判据各带单测。
+- 单元检查从 17 条增加到 22 条。
+
+### 已知行为（非插件缺陷）
+
+自动续跑的那一轮正在跑时，输入框仍按「忙碌」处理——这是宿主 `ui-conversation` 的 composer 行为。
+要立即接管：先按停止，或 `/failover pause`；两种情况下插件都不会再自行起轮。
 
 ## 1.0.0 — 2026-12-11
 
