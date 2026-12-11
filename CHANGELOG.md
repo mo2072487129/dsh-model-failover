@@ -1,5 +1,30 @@
 # Changelog
 
+## 1.2.0 — 2026-12-11
+
+三个在 2026-12-11 跑飞事故里暴露的缺陷，逐个修掉。
+
+### 熔断器（新增，默认开）
+
+`maxConsecutiveFailures`（默认 5）：连续这么多次切换都没换来一个成功轮次，会话自动 `paused` 并打 warn，
+**触发那一次不再代投续跑**——队列当场停住，不需要人守着。任何非 `error` 的轮次结束（completed / aborted /
+blocked / max-tokens）都会把计数清零；`0` 表示关闭熔断（仅限有人盯着的场景）。
+
+### busy 时的 `/failover` 终于可达
+
+跑飞时 composer 处于 busy，回车被 `ui-conversation` 当成 steer，`/failover stop all` 变成一条排队消息，
+根本没到 `commands.execute`。现在 `agent/pre-step` 会检查待处理批次：**来自真实用户**（`source.kind === 'user'`）
+且文本是 `/failover …` 的消息被执行并从批次里摘掉，模型看不到它；批次被摘空时该步不会发起模型调用。
+`plugin:*` 注入即使文本相同也照常通过。
+
+- 命令逻辑抽成 `runVerb()`，命令与救急路径共用同一份实现。
+- `/failover status` 增加 `streak`（当前连续失败 / 熔断阈值）。
+
+### 已知限制（冻结在事故报告里）
+
+`composer` 的 busy 语义属于宿主，插件只是绕开它；真正的修法应由 `ui-conversation` 在 busy 时把 `/` 开头的
+内容交给 `commands.execute`。
+
 ## 1.1.2 — 2026-12-11
 
 跑飞事故复盘（`docs/INCIDENT-2026-12-11.md`）后的收口。

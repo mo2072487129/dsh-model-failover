@@ -60,6 +60,9 @@ const DEFAULT_EXCLUDE_PROVIDERS = Object.freeze(['deepseek-account', 'deepseek-o
 
 const MAX_TRACKED_SESSIONS = 500
 
+/** A queued line a busy composer steered into the inbox instead of executing. */
+const COMMAND_LINE = /^\/failover(?:\s+([\s\S]*))?$/i
+
 function deepFreeze(value) {
   if (value !== null && typeof value === 'object' && !Object.isFrozen(value)) {
     Object.freeze(value)
@@ -173,6 +176,10 @@ function normalizeConfig(raw) {
     cooldownMs: finiteOr(input.cooldownMs, 0),
     // 0 means "no cap": keep rotating for as long as the account list allows.
     maxSwitchesPerSession: finiteOr(input.maxSwitchesPerSession, 60),
+    // A rotation that keeps dying is a rotation nobody is watching. After this
+    // many switches without a single completed turn the session pauses itself.
+    // 0 disables the breaker (not recommended outside a supervised run).
+    maxConsecutiveFailures: finiteOr(input.maxConsecutiveFailures, 5, 0),
     cycle: input.cycle !== false,
     discoverTimeoutMs: finiteOr(input.discoverTimeoutMs, 2500, 100),
     discoveryCacheMs: finiteOr(input.discoveryCacheMs, 60_000),
@@ -349,7 +356,15 @@ export function apply(ctx, rawConfig) {
   function stateOf(sessionId) {
     let state = sessions.get(sessionId)
     if (state === undefined) {
-      state = { attempted: new Set(), switches: 0, lastAt: 0, pending: undefined, pendingSince: 0, paused: config.startPaused }
+      state = {
+        attempted: new Set(),
+        switches: 0,
+        lastAt: 0,
+        pending: undefined,
+        pendingSince: 0,
+        paused: config.startPaused,
+        streak: 0,
+      }
       if (sessions.size >= MAX_TRACKED_SESSIONS) {
         const oldest = sessions.keys().next()
         if (oldest.done === false) sessions.delete(oldest.value)
@@ -487,10 +502,23 @@ export function apply(ctx, rawConfig) {
 
     state.attempted.add(routeKey(route))
     state.switches += 1
+    state.streak += 1
     state.lastAt = now
     logger.info?.(
       `model-failover: session ${sessionId} hit ${describeFailure(failure)}; continuing on ${routeLabel(route)}`,
     )
+    // Circuit breaker: an unwatched rotation burns every credential in the pool
+    // and floods the inbox with continuations. Once the streak reaches the cap,
+    // stop switching and say why, instead of carrying on silently.
+    if (config.maxConsecutiveFailures > 0 && state.streak >= config.maxConsecutiveFailures) {
+      state.paused = true
+      state.pending = undefined
+      logger.warn?.(
+        `model-failover: session ${sessionId} paused after ${state.streak} consecutive failed switches`
+        + ` (maxConsecutiveFailures=${config.maxConsecutiveFailures}); /failover resume restarts it`,
+      )
+      return undefined
+    }
     // The failed step keeps its prepared route, so no retry is requested here:
     // the queued followup opens the next turn on the newly recorded route.
     return undefined
@@ -530,6 +558,9 @@ export function apply(ctx, rawConfig) {
         sessions.delete(sessionId)
         return
       }
+      // Any non-error ending means the rotation is not dying on its own: a
+      // user stop or a recovered turn restarts the breaker count.
+      if (kind !== 'error') state.streak = 0
       if (sessions.size > MAX_TRACKED_SESSIONS) sessions.delete(sessionId)
       return
     }
@@ -599,6 +630,87 @@ export function apply(ctx, rawConfig) {
       return []
     }
   }
+  /**
+   * Execute one `/failover` verb against a live agent.
+   *
+   * Shared by the registered command and the pre-step rescue path: a busy
+   * composer steers a slash line into the inbox instead of handing it to
+   * `commands.execute`, so the same verb has to be reachable from the queue.
+   * @param {object} agent - receiving agent.
+   * @param {string} rawVerbatim - text after the command name.
+   * @returns {Promise<{kind: 'success'|'error', text: string}>} the outcome to show.
+   */
+  async function runVerb(agent, rawVerbatim) {
+    const sessionId = typeof agent?.id === 'string' ? agent.id : undefined
+    if (sessionId === undefined) return { kind: 'error', text: 'model-failover: this agent has no session id' }
+    const state = stateOf(sessionId)
+    const verb = String(rawVerbatim ?? '').trim().toLowerCase()
+
+    if (verb === 'stop' || verb === 'kill' || verb === 'abort' || verb === 'stop all' || verb === 'stopall' || verb === 'kill all') {
+      const every = verb === 'stop all' || verb === 'stopall' || verb === 'kill all'
+      const targets = every ? liveAgents().filter(candidate => typeof candidate?.id === 'string') : [agent]
+      const stopped = []
+      for (const target of targets) {
+        const targetId = typeof target?.id === 'string' ? target.id : undefined
+        if (targetId === undefined) continue
+        const what = stopAgent(target, targetId)
+        stopped.push(`${targetId.slice(0, 12)}: ${what.length === 0 ? 'idle' : what.join(' + ')}`)
+      }
+      return {
+        kind: 'success',
+        text: stopped.length === 0
+          ? 'model-failover: stopped (nothing was running or queued)'
+          : `model-failover: stopped and paused\n${stopped.join('\n')}\n/failover resume turns it back on`,
+      }
+    }
+
+    if (verb === 'pause' || verb === 'off') {
+      state.paused = true
+      state.pending = undefined
+      state.streak = 0
+      return { kind: 'success', text: 'model-failover: paused — this session will not switch models or resume on its own' }
+    }
+    if (verb === 'resume' || verb === 'on' || verb === 'start') {
+      state.paused = false
+      state.streak = 0
+      return { kind: 'success', text: 'model-failover: active again' }
+    }
+    if (verb.length > 0 && verb !== 'status') {
+      return { kind: 'error', text: 'usage: /failover [status|pause|resume|stop|stop all]' }
+    }
+
+    let current
+    try {
+      current = typeof agent.model?.current === 'function' ? agent.model.current() : undefined
+    } catch {
+      current = undefined
+    }
+    try {
+      runtime.llm = typeof ctx.get === 'function' ? ctx.get('llm') : undefined
+    } catch {
+      runtime.llm = undefined
+    }
+    let pool = []
+    try {
+      pool = await resolvePool(config, runtime)
+    } catch {
+      pool = []
+    }
+    const next = pickNext(pool, current, state.attempted)
+    const cap = config.maxSwitchesPerSession > 0 ? `${state.switches} / ${config.maxSwitchesPerSession}` : `${state.switches} (unlimited)`
+    return {
+      kind: 'success',
+      text: [
+        `model-failover: ${state.paused ? 'paused' : 'active'}`,
+        `switches: ${cap}`,
+        `streak: ${state.streak} / ${config.maxConsecutiveFailures}`,
+        `current: ${current === undefined ? 'unknown' : routeLabel(current)}`,
+        `next: ${next === undefined ? 'none' : routeLabel(next)}`,
+        `candidates: ${pool.length}`,
+      ].join('\n'),
+    }
+  }
+
   function installCommand() {
     let commands
     try {
@@ -611,81 +723,63 @@ export function apply(ctx, rawConfig) {
     }
     return commands.register({
       name: 'failover',
-      description: 'Quota failover for this session: /failover [status|pause|resume|stop]',
-      handler: async ({ agent, rawInput }) => {
-        const sessionId = typeof agent?.id === 'string' ? agent.id : undefined
-        if (sessionId === undefined) return { kind: 'error', text: 'model-failover: this agent has no session id' }
-        const state = stateOf(sessionId)
-        const verb = String(rawInput ?? '').trim().toLowerCase()
-
-        if (verb === 'stop' || verb === 'kill' || verb === 'abort' || verb === 'stop all' || verb === 'stopall') {
-          const text = String(rawInput ?? '').trim().toLowerCase()
-          const every = text === 'stop all' || text === 'stopall' || text === 'kill all'
-          const targets = every
-            ? liveAgents().filter(candidate => typeof candidate?.id === 'string')
-            : [agent]
-          const stopped = []
-          for (const target of targets) {
-            const targetId = typeof target?.id === 'string' ? target.id : undefined
-            if (targetId === undefined) continue
-            const what = stopAgent(target, targetId)
-            stopped.push(`${targetId.slice(0, 12)}: ${what.length === 0 ? 'idle' : what.join(' + ')}`)
-          }
-          return {
-            kind: 'success',
-            text: stopped.length === 0
-              ? 'model-failover: stopped (nothing was running or queued)'
-              : `model-failover: stopped and paused\n${stopped.join('\n')}\n/failover resume turns it back on`,
-          }
-        }
-
-        if (verb === 'pause' || verb === 'off') {
-          state.paused = true
-          state.pending = undefined
-          return { kind: 'success', text: 'model-failover: paused — this session will not switch models or resume on its own' }
-        }
-        if (verb === 'resume' || verb === 'on' || verb === 'start') {
-          state.paused = false
-          return { kind: 'success', text: 'model-failover: active again' }
-        }
-        if (verb.length > 0 && verb !== 'status') {
-          return { kind: 'error', text: 'usage: /failover [status|pause|resume|stop]' }
-        }
-
-        let current
-        try {
-          current = typeof agent.model?.current === 'function' ? agent.model.current() : undefined
-        } catch {
-          current = undefined
-        }
-        try {
-          runtime.llm = typeof ctx.get === 'function' ? ctx.get('llm') : undefined
-        } catch {
-          runtime.llm = undefined
-        }
-        let pool = []
-        try {
-          pool = await resolvePool(config, runtime)
-        } catch {
-          pool = []
-        }
-        const next = pickNext(pool, current, state.attempted)
-        const cap = config.maxSwitchesPerSession > 0 ? `${state.switches} / ${config.maxSwitchesPerSession}` : `${state.switches} (unlimited)`
-        return {
-          kind: 'success',
-          text: [
-            `model-failover: ${state.paused ? 'paused' : 'active'}`,
-            `switches: ${cap}`,
-            `current: ${current === undefined ? 'unknown' : routeLabel(current)}`,
-            `next: ${next === undefined ? 'none' : routeLabel(next)}`,
-            `candidates: ${pool.length}`,
-          ].join('\n'),
-        }
-      },
+      description: 'Quota failover for this session: /failover [status|pause|resume|stop|stop all]',
+      handler: ({ agent, rawInput }) => runVerb(agent, rawInput),
     })
   }
 
   const disposeCommand = installCommand()
+
+  /** Text a queued message carries, ignoring non-text blocks. */
+  function messageText(message) {
+    const content = message?.content
+    if (!Array.isArray(content)) return ''
+    const parts = []
+    for (const block of content) {
+      if (block !== null && typeof block === 'object' && block.type === 'text' && typeof block.text === 'string') {
+        parts.push(block.text)
+      }
+    }
+    return parts.join('\n').trim()
+  }
+
+  /**
+   * Rescue a `/failover` line the composer queued instead of executing.
+   *
+   * While a turn is running, `ui-conversation` submits Enter as a steer, so the
+   * slash line lands in `next-step` and would otherwise reach the model — which
+   * is exactly when the user needs the brake (a runaway rotation keeps the
+   * composer busy). Consuming the message here makes the command reachable from
+   * the queue; an emptied batch then ends the step without a model call.
+   */
+  const disposePreStep = ctx.on('agent/pre-step', async (payload, next) => {
+    const decision = await next()
+    if (disposed) return decision
+    if (decision === null || typeof decision !== 'object' || decision.kind !== 'enter') return decision
+    if (!Array.isArray(decision.messages) || decision.messages.length === 0) return decision
+
+    const keep = []
+    const verbs = []
+    for (const message of decision.messages) {
+      // Only a real user message can be a command; runtime context and
+      // `plugin:*` injections must keep flowing into the step.
+      if (message?.source?.kind !== 'user') { keep.push(message); continue }
+      const match = COMMAND_LINE.exec(messageText(message))
+      if (match === null) { keep.push(message); continue }
+      verbs.push(match[1] ?? 'status')
+    }
+    if (verbs.length === 0) return decision
+
+    for (const verb of verbs) {
+      try {
+        const result = await runVerb(payload.agent, verb)
+        logger.info?.(`model-failover: ran "/failover ${verb}" from the queue: ${result.text}`)
+      } catch (error) {
+        warn(`could not run "/failover ${verb}" from the queue`, error)
+      }
+    }
+    return { ...decision, messages: keep }
+  })
 
   ctx.effect(() => () => {
     disposed = true
@@ -693,6 +787,7 @@ export function apply(ctx, rawConfig) {
     disposeSessionEvent()
     disposeStatus()
     disposeCommand()
+    disposePreStep()
     sessions.clear()
   }, 'model-failover: release failover listeners')
 }

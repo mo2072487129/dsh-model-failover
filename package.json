@@ -1,6 +1,6 @@
 {
   "name": "@local/model-failover",
-  "version": "1.1.2",
+  "version": "1.2.0",
   "private": true,
   "type": "module",
   "description": "Keep a DeepSeek Harness session going when the model's quota runs out: switch to the next custom model (rolling through the list) and continue the same objective.",

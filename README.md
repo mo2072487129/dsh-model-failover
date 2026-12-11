@@ -72,11 +72,13 @@ model and carries a built-in `[model changed: A → B]` notice.
 The rotation only lives while you let it, and it yields the moment you decide something else:
 
 - **`/failover stop`** — the one that actually stops a runaway rotation: aborts the running turn *and* clears the messages already queued in the host inbox. `/failover stop all` does it for every live session.
+- **While the composer is busy** the slash line is steered into the queue instead of executed; the plugin's `agent/pre-step` listener recognises a `/failover` line from a real user, runs it, and drops it from the batch, so the command still works when you most need it.
 - **Stop button** ends the turn as `aborted`, and the queued continuation is discarded — nothing restarts behind your back.
 - **Typing your own message first** discards the continuation: your objective wins, not the borrowed one.
 - **Input you already queued** makes the plugin skip its insertion instead of racing yours into the same turn.
-- `/failover pause` stops switching and resuming for this session, `/failover resume` turns it back on, and `/failover status` prints the state, the current route, the next candidate and the switch count.
+- `/failover pause` stops switching and resuming for this session, `/failover resume` turns it back on, and `/failover status` prints the state, the current route, the next candidate, the switch count and the breaker streak.
 - `startPaused: true` loads the plugin already paused, so nothing rotates until you explicitly resume.
+- **Circuit breaker** (`maxConsecutiveFailures`, default 5): a rotation that keeps dying pauses itself and stops queueing continuations, instead of burning every credential in the pool unattended.
 
 `pause` alone cannot rescue a rotation that is already running: it only blocks *future* deliveries, while a
 continuation already spliced into `next-turn` will be claimed by the host. Only `stop` (or `cancel()`)
@@ -186,11 +188,13 @@ claim 排队中的 follow-up，消息否则会一直躺在收件箱里，直到�
 轮转只在你允许的范围内存在，你一表态它就让位：
 
 - **`/failover stop`**：真正能止住跑飞轮转的那一条——中止正在跑的这一轮，**并且**清空已经排进宿主队列的消息。`/failover stop all` 一次停掉所有 live 会话。
+- **输入框忙碌时**，斜杠命令会被当成 steer 排进队列；插件的 `agent/pre-step` 监听会认出**真实用户**发出的 `/failover` 行，就地执行并把它从批次里摘掉，所以最需要它的时候仍然可用。
 - **按停止**：这一轮以 `aborted` 收尾，排队中的续跑消息被丢弃——不会再在你背后起新轮。
 - **你先发自己的消息**：续跑被丢弃，你的目标优先，旧目标不会顶上来。
 - **你已经排队了输入**：插件直接跳过投递，而不是把它和你的指令塞进同一轮。
-- `/failover pause` 让本会话停止切换与续跑，`/failover resume` 恢复，`/failover status` 打印状态、当前路由、下一个候选与已切换次数。
+- `/failover pause` 让本会话停止切换与续跑，`/failover resume` 恢复，`/failover status` 打印状态、当前路由、下一个候选、已切换次数与熔断计数。
 - `startPaused: true` 装载即暂停，除非你显式 `resume`，否则不轮转。
+- **熔断器**（`maxConsecutiveFailures`，默认 5）：连续这么多次切换都失败，会话自动暂停且不再投递续跑，不会在无人看管时把整池凭据烧光。
 
 单靠 `pause` 救不回已经在跑的轮转：它只拦**未来**的投递，而已经 splice 进 `next-turn` 的续跑消息
 照样会被宿主 claim。只有 `stop`（也就是 `cancel()`）能把那条队列清掉。

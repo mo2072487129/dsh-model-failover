@@ -348,6 +348,7 @@ async function caseUnlimitedSwitches() {
     chain: ['a/m1', 'b/m2'],
     cooldownMs: 0,
     maxSwitchesPerSession: 0,
+    maxConsecutiveFailures: 0,
   })
   const agent = fakeAgent({ provider: 'a', model: 'm1' })
   for (let index = 0; index < 6; index += 1) {
@@ -356,6 +357,90 @@ async function caseUnlimitedSwitches() {
     agent.model.current = () => agent.selected[agent.selected.length - 1]
   }
   assert.equal(agent.selected.length, 6, 'maxSwitchesPerSession: 0 表示不限次')
+}
+
+async function caseCircuitBreakerPauses() {
+  const { requestError, status } = harness({
+    chain: ['a/m1', 'b/m2'],
+    cooldownMs: 0,
+    maxConsecutiveFailures: 3,
+  })
+  const agent = fakeAgent({ provider: 'a', model: 'm1' })
+  for (let index = 0; index < 3; index += 1) {
+    await fail(requestError, agent, quotaFailure, { turn: index + 1 })
+    converge(status, agent)
+    agent.model.current = () => agent.selected[agent.selected.length - 1]
+  }
+  assert.equal(agent.selected.length, 3, '连续 3 次切换后到顶')
+  await fail(requestError, agent, quotaFailure, { turn: 4 })
+  converge(status, agent)
+  assert.equal(agent.selected.length, 3, '熔断后不再切换')
+  assert.equal(agent.followups.length, 2, '触发熔断的那一次不再代投续跑，队列就此停住')
+}
+
+async function caseBreakerResetsOnResume() {
+  const registered = []
+  const { requestError, status } = harness(
+    { chain: ['a/m1', 'b/m2'], cooldownMs: 0, maxConsecutiveFailures: 3 },
+    { commands: { register(definition) { registered.push(definition); return () => {} } } },
+  )
+  const command = registered.find(definition => definition.name === 'failover')
+  const agent = fakeAgent({ provider: 'a', model: 'm1' })
+  for (let index = 0; index < 3; index += 1) {
+    await fail(requestError, agent, quotaFailure, { turn: index + 1 })
+    converge(status, agent)
+    agent.model.current = () => agent.selected[agent.selected.length - 1]
+  }
+  await command.handler({ agent, rawInput: 'resume' })
+  await fail(requestError, agent, quotaFailure, { turn: 9 })
+  converge(status, agent)
+  assert.equal(agent.selected.length, 4, 'resume 会清零 streak，允许重新开始')
+}
+
+async function caseQueuedCommandIsRescued() {
+  const registered = []
+  const { requestError, status, listeners } = harness(
+    { chain: ['a/m1', 'b/m2'], cooldownMs: 0 },
+    { commands: { register(definition) { registered.push(definition); return () => {} } } },
+  )
+  const preStep = listeners.get('agent/pre-step')
+  assert.equal(typeof preStep, 'function', 'agent/pre-step 救急监听已注册')
+  const agent = fakeAgent({ provider: 'a', model: 'm1' })
+  await fail(requestError, agent, quotaFailure)
+  agent.inbox.hasPending = true
+
+  const queued = {
+    id: 'm-1',
+    role: 'user',
+    source: { kind: 'user' },
+    content: [{ type: 'text', text: '/failover stop' }],
+  }
+  const out = await preStep(
+    { agent, messages: [queued], turn: 2, step: 1, signal: new AbortController().signal },
+    async () => ({ kind: 'enter', messages: [queued], toolSet: { dispose() {} } }),
+  )
+  assert.equal(out.messages.length, 0, '命令被吃掉，不会送进模型')
+  assert.equal(agent.cancels.length, 1, '排队里的命令确实执行了 stop')
+  assert.equal(agent.cleared.length, 1, '并清空了队列')
+
+  const plain = { id: 'm-2', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '继续做别的' }] }
+  const kept = await preStep(
+    { agent, messages: [plain], turn: 3, step: 1, signal: new AbortController().signal },
+    async () => ({ kind: 'enter', messages: [plain], toolSet: { dispose() {} } }),
+  )
+  assert.equal(kept.messages.length, 1, '普通消息原样通过')
+
+  const injected = {
+    id: 'm-3',
+    role: 'user',
+    source: { kind: 'plugin:other' },
+    content: [{ type: 'text', text: '/failover stop' }],
+  }
+  const untouched = await preStep(
+    { agent, messages: [injected], turn: 4, step: 1, signal: new AbortController().signal },
+    async () => ({ kind: 'enter', messages: [injected], toolSet: { dispose() {} } }),
+  )
+  assert.equal(untouched.messages.length, 1, '插件注入不算用户命令')
 }
 
 async function caseCompletedTurnResets() {
@@ -539,6 +624,8 @@ const cases = [
   ['a single candidate does not spin', caseSingleRouteDoesNotSpin],
   ['cycle: false stops once everything is tried', caseCycleDisabledStops],
   ['maxSwitchesPerSession: 0 is unlimited', caseUnlimitedSwitches],
+  ['the circuit breaker pauses a dying rotation', caseCircuitBreakerPauses],
+  ['resume clears the breaker streak', caseBreakerResetsOnResume],
   ['a completed turn resets the accounting', caseCompletedTurnResets],
   ['two sessions keep independent accounting', caseTwoSessionsIndependent],
   ['a user stop cancels the continuation', caseUserStopCancelsContinuation],
@@ -548,6 +635,7 @@ const cases = [
   ['/failover pause stops switching and resuming', casePausedSessionDoesNothing],
   ['/failover stop aborts and clears the queue', caseStopCommandAbortsAndClears],
   ['startPaused loads the brake first', caseStartPaused],
+  ['a queued /failover line is rescued from the inbox', caseQueuedCommandIsRescued],
 ]
 
 let failed = 0

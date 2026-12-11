@@ -41,7 +41,6 @@
 两种来源都不含插件自己编的模型名，全部来自已挂载的适配器。
 
 ## 用户意图优先
-
 续跑消息只在「这是插件该做的事」时才投递，四条判据全部来自会话日志与会话状态：
 
 | 场景 | 判据 | 结果 |
@@ -54,6 +53,22 @@
 `plugin:*` 注入（例如 work-reminder、runtime-context）**不**算用户决定：它们的 `source.kind` 不是 `user`，不会打断续跑。
 
 只有 `reason.kind === 'error'` 的 turn 才保留 pending——这正是续跑存在的理由；`completed`、`blocked`、`max-tokens`、`aborted` 一律丢弃。
+
+## 熔断器与忙碌态救急
+
+两条都是事故后的补强，默认启用：
+
+| 机制 | 触发 | 行为 |
+|---|---|---|
+| 熔断（`maxConsecutiveFailures`，默认 5） | 连续 N 次切换都没有成功轮次 | 会话置 `paused`、清 `pending`，触发那一次不投续跑，`logger.warn` 说明原因 |
+| 忙碌态救急（`agent/pre-step`） | 待处理批次里有**真实用户**发的 `/failover …` | 就地执行并从批次摘除；批次摘空则该步不发起模型调用 |
+
+熔断计数在任何非 `error` 的轮次结束（`completed` / `aborted` / `blocked` / `max-tokens`）清零；
+`/failover pause` 与 `/failover resume` 也会清零，避免旧计数把刚恢复的会话立刻又掐掉。
+
+救急路径存在的理由：composer 在 busy 时把回车当 `steer`，`/failover stop all` 会变成排队消息，到不了
+`commands.execute`——而这正是用户最需要刹车的时候。判据只认 `source.kind === 'user'`，`plugin:*` 注入即使
+文本相同也照常进模型。
 
 ## 配置项
 
@@ -73,6 +88,7 @@
 | `continueText` | 内置续跑文案 | 续跑消息正文（第一遍用完整文案，整池第二遍起自动换成短文案，避免轮转把 transcript 塞满） |
 | `cooldownMs` | `0` | 两次切换的最小间隔。额度失败是毫秒级返回，留空档会把第二次切换挡掉，所以默认 0；想限速再调大 |
 | `maxSwitchesPerSession` | `60` | 单 Session 切换上限，`0` = 不限（一直轮转） |
+| `maxConsecutiveFailures` | `5` | 熔断阈值：连续这么多次切换都没有一个成功轮次，会话自动暂停且触发那一次不再投续跑；`0` = 关闭熔断 |
 | `discoverTimeoutMs` | `2500` | 单次 `listModels` 超时（并行） |
 | `discoveryCacheMs` | `60000` | 枚举缓存时长 |
 

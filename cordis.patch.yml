@@ -33,6 +33,7 @@
 #   continueText: '...'          # 第一遍续跑消息正文（第二遍起用短文案）
 #   cooldownMs: 0                # 两次切换的最小间隔；额度失败是毫秒级，默认不留空档
 #   maxSwitchesPerSession: 60    # 单 Session 上限；0 = 不限（会一直轮转）
+#   maxConsecutiveFailures: 5    # 熔断：连续这么多次切换都没成功就自动暂停且不再投续跑；0 = 关闭熔断
 #   discoverTimeoutMs: 2500      # 单次目录枚举超时（并行）
 #   discoveryCacheMs: 60000      # 目录缓存
 #
