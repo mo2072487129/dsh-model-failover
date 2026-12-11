@@ -1,19 +1,27 @@
-# Model failover
+# Model failover · 模型额度故障转移
 
 [![ci](https://github.com/mo2072487129/dsh-model-failover/actions/workflows/ci.yml/badge.svg)](https://github.com/mo2072487129/dsh-model-failover/actions/workflows/ci.yml)
+
+**Language:** [English](#english) · [简体中文](#简体中文)
+
+---
+
+<a id="english"></a>
+
+## English
 
 A DeepSeek Harness Host bundle. When a model request fails because the **quota or balance is exhausted**
 (the session shows「本轮运行失败 · 当前请求的额度已用尽」), it switches the session to the next model
 route and wakes a follow-up turn that continues the same objective, instead of leaving the turn dead.
 
-## Install
+### Install
 
 1. **Plugins** → **Add plugin** → pick this directory, or let the agent run
    `plugin_manager` `install_bundle` with this absolute directory.
 2. The new row is `Model failover` (row id `model-failover`).
 3. Open a **new** session: the listener is installed with the profile, not with a running turn.
 
-## Configure
+### Configure
 
 Everything is optional; an empty config auto-discovers routes from the mounted adapters.
 
@@ -24,7 +32,7 @@ Everything is optional; an empty config auto-discovers routes from the mounted a
     chain:                                   # explicit order wins over discovery
       - vendor-a/chat-large
       - vendor-b/chat-large
-      - provider: vendor-c                # object form also carries a reasoning effort
+      - provider: vendor-c                   # object form also carries a reasoning effort
         model: chat-large
         reasoningEffort: high
     onlyConfigurable: true                   # only providers added in Settings → Models
@@ -46,7 +54,7 @@ When the next model is exhausted too, the rotation continues: once every route h
 pass restarts from the row after the current one (`cycle: true`). `maxSwitchesPerSession` is the only
 brake — set it to `0` to rotate indefinitely.
 
-## Behaviour
+### Behaviour
 
 | Failure | Handled here |
 |---|---|
@@ -59,7 +67,7 @@ not during the failed turn: a turn that ends by throwing never claims a queued f
 would otherwise sit in the inbox until you typed something. The next turn then runs on the newly selected
 model and carries a built-in `[model changed: A → B]` notice.
 
-## Limits
+### Limits
 
 - Per-session accounting: the tried set and the counter reset on a `completed` turn.
 - Nothing is written outside the session log — no custom event types, no profile file edits.
@@ -67,7 +75,7 @@ model and carries a built-in `[model changed: A → B]` notice.
 
 See `docs/DETAIL.md` for the harness wiring references and the verification checklist.
 
-## Development
+### Development
 
 ```sh
 node --check index.js        # syntax
@@ -76,13 +84,13 @@ node tools/test-failover.mjs # 17 decision-path checks, no Harness needed
 
 CI runs the same two commands on Node 22 and 24.
 
-## Publish
+### Publish
 
 Create an **empty** public repository on GitHub (no README, no .gitignore, no license — this checkout
 already has them), then from the checkout:
 
 ```powershell
-./scripts/publish.ps1 -Account <your-github-account>
+./scripts/publish.ps1 -Account YOUR_ACCOUNT
 # optional: -Author "Your Name" -Email "you@example.com"   (also fixes the commit author)
 ```
 
@@ -90,9 +98,102 @@ The script rewrites the `OWNER` placeholder in `package.json`, sets the remote, 
 `-SkipPush` stops after the rewrite. Prefer doing it by hand? Edit the three `OWNER` URLs, then:
 
 ```sh
-git remote add origin https://github.com/<account>/dsh-model-failover.git
+git remote add origin https://github.com/YOUR_ACCOUNT/dsh-model-failover.git
 git push -u origin main
 ```
 
 Replace the copyright holder in `LICENSE` if you publish under your own name.
 
+---
+
+<a id="简体中文"></a>
+
+## 简体中文
+
+DeepSeek Harness 的 Host 插件。当一次模型请求因为**额度或余额用尽**失败（会话里显示「本轮运行失败 · 当前请求的额度已用尽」）时，
+把当前会话切到下一个模型路由，并唤醒下一轮接着同一个目标继续，而不是让这一轮就此终止。
+
+### 安装
+
+1. **Plugins** → **Add plugin** → 选中本目录；或者让 agent 用 `plugin_manager` `install_bundle` 传本目录的绝对路径。
+2. 新增的行叫 `Model failover`（行 id `model-failover`）。
+3. **新开**一个会话：监听器随 profile 装载，不随正在运行的那一轮。
+
+### 配置
+
+全部可选；留空配置时，插件自动从已挂载的适配器枚举路由。
+
+```yaml
+- id: model-failover
+  name: '@local/model-failover'
+  config:
+    chain:                                   # 显式顺序优先于自动枚举
+      - vendor-a/chat-large
+      - vendor-b/chat-large
+      - provider: vendor-c                   # 对象写法可带 reasoning effort
+        model: chat-large
+        reasoningEffort: high
+    onlyConfigurable: true                   # 只保留「设置 → 模型」里添加的 provider
+    excludeProviders: ['deepseek-account', 'deepseek-official']
+    cycle: true                              # 整池试完一遍后从头再来，而不是停下
+    autoContinue: true                       # 写入续跑消息并唤醒下一轮
+    cooldownMs: 0                            # 不留空档：额度失败是毫秒级返回
+    maxSwitchesPerSession: 60                # 0 = 不限次，一直轮转
+```
+
+`chain` 的元素也可以直接写字符串：`provider/model`；当模型 id 本身含 `/` 时用 `provider::model`。
+`chain: []`（默认）时，插件使用与会话模型选择器**同一份目录**——provider 注册顺序，再是每个 provider
+自己的模型顺序，不做任何重排——取**失败模型的下一行**，走到末尾环状回第一条。已登录的账号路由
+（`deepseek-account`）与官方 API key 路由（`deepseek-official`）被排除，所以账号模型失败时会落到第一个
+自定义模型，而不是账号组里的另一个模型。
+
+下一个模型也额度用尽时，轮转继续：整池试完一遍后，从当前模型的下一行重新开始（`cycle: true`）。
+`maxSwitchesPerSession` 是唯一的闸门，设成 `0` 就是无限轮转。
+
+### 行为
+
+| 失败类型 | 是否接管 |
+|---|---|
+| `QUOTA`、`ACCOUNT_QUOTA` 及别名，或消息文本里的 额度/余额/配额 用尽、不足 | 切换路由并续跑 |
+| `RATE_LIMIT`、`TIMEOUT`、`TRANSPORT`、`5xx`、凭据错误 | 不接管——仍由 provider 的 `retryPolicy`（`dsh-llm-retry`）处理 |
+
+失败的那一步保留它已经准备好的路由（循环会拒绝 step 中途改路由），所以那一轮的报错行照常显示。
+续跑消息是在 **driver 收敛到 idle 的那一刻**投递的，不在失败的轮次内：错误结束的 turn 永远不会自己
+claim 排队中的 follow-up，消息否则会一直躺在收件箱里，直到你手动再发一句话。随后的新一轮跑在新模型上，
+并带一条内置的 `[model changed: A → B]` 提示。
+
+### 限制
+
+- 按会话记账：已试集合与计数器在某一轮 `completed` 时重置。
+- 除会话日志外不写任何东西——不写自定义事件类型，不改 profile 文件。
+- 路由名只来自 `chain` 或运行中的 `llm` 适配器目录，插件不自己编。
+
+harness 挂点证据与验收清单见 `docs/DETAIL.md`。
+
+### 开发
+
+```sh
+node --check index.js        # 语法
+node tools/test-failover.mjs # 17 条决策路径，不需要启动 Harness
+```
+
+CI 在 Node 22 与 24 上跑同样两条命令。
+
+### 发布
+
+在 GitHub 上建一个**空的** public 仓库（不要勾 README、.gitignore、license——本仓库已有），然后在仓库里：
+
+```powershell
+./scripts/publish.ps1 -Account YOUR_ACCOUNT
+# 可选：-Author "你的名字" -Email "you@example.com"（同时修正提交作者）
+```
+
+脚本会改掉 `package.json` 里的 `OWNER` 占位、设置 remote、推送 `main`；`-SkipPush` 只做到改写为止。
+想手动来？把三处 `OWNER` URL 改掉，然后：
+
+```sh
+git remote add origin https://github.com/YOUR_ACCOUNT/dsh-model-failover.git
+git push -u origin main
+```
+
+如果要署自己的名字，把 `LICENSE` 里的版权人一并改掉。

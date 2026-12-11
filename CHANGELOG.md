@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- README 改为中英双语：单文件，顶部语言切换（English / 简体中文），两段内容等价。
+- README 与发布流程里的占位符改为 `YOUR_ACCOUNT`，不再使用尖括号写法（尖括号会被 Markdown 当成 HTML 标签，也会被 PowerShell 当成重定向运算符）。
+
 ## 1.0.0 — 2026-12-11
 
 首个可用版本。
