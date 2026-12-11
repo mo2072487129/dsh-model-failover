@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.1.2 — 2026-12-11
+
+跑飞事故复盘（`docs/INCIDENT-2026-12-11.md`）后的收口。
+
+- **`startPaused: true`** 现在是推荐配置：装载即暂停，必须 `/failover resume` 才轮转。
+- 文档写清「pause 只挡未来投递、stop 才清队列」，并给出有效止损顺序：禁用插件 → 杀工具子进程 → 完全退出 app（Host 收尾时 `inbox` 会以 `outcome: "canceled"` 清空）。
+- 已知限制：composer 在 busy 时把 `/failover stop` 也当 steer 入队，命令到不了 `commands.execute`；这是宿主 `ui-conversation` 行为，插件层无法绕过，此时只能用 UI 停止按钮或退出 app。
+
 ## 1.1.1 — 2026-12-11
 
 轮转跑飞之后真正能止住。
