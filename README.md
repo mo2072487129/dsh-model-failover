@@ -1,5 +1,7 @@
 # Model failover
 
+[![ci](https://github.com/mo2072487129/dsh-model-failover/actions/workflows/ci.yml/badge.svg)](https://github.com/mo2072487129/dsh-model-failover/actions/workflows/ci.yml)
+
 A DeepSeek Harness Host bundle. When a model request fails because the **quota or balance is exhausted**
 (the session shows「本轮运行失败 · 当前请求的额度已用尽」), it switches the session to the next model
 route and wakes a follow-up turn that continues the same objective, instead of leaving the turn dead.
